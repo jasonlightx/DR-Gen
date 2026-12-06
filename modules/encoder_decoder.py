@@ -113,20 +113,20 @@ class AttentionPool(nn.Module):
         return global_feat, weights.squeeze(-1)
 
 
-# ==============================================================================
-# ==============================================================================
+
 class VisualSemanticAdapter(nn.Module):
     def __init__(self, d_model):
         super(VisualSemanticAdapter, self).__init__()
         self.proj = nn.Sequential(
             nn.Linear(d_model, d_model),
             nn.LayerNorm(d_model),
-            nn.GELU(),
+            nn.GELU(), 
             nn.Linear(d_model, d_model)
         )
-        self.norm = nn.LayerNorm(d_model)
+        self.norm = nn.LayerNorm(d_model)  
 
     def forward(self, visual_anchor, learnable_query):
+
         projected_anchor = self.proj(visual_anchor)
         return self.norm(projected_anchor + learnable_query)
 
@@ -159,12 +159,10 @@ class Encoder(nn.Module):
         self.PAM = clones(PAM, N)
         self.N = N
 
-        # ============================================================
-        # ============================================================
+
         self.query_bias = nn.Parameter(torch.randn(2, 512))  # 2 = 1 Macro + 1 Micro
 
-        # ============================================================
-        # ============================================================
+
         self.vsa = VisualSemanticAdapter(layer.d_model)
 
         self.latents_t = nn.Parameter(torch.randn(1, 512))
@@ -175,14 +173,14 @@ class Encoder(nn.Module):
             if 'features' in bank_data:
                 self.short_text = bank_data['features']
             else:
-                raise KeyError("❌ The bank dictionary does not contain the 'features' key.")
+                raise KeyError(f"❌ Bank字典中找不到 'features' 键。")
         else:
             self.short_text = bank_data
 
         if self.short_text.dim() == 3 and self.short_text.size(0) == 1:
             self.short_text = self.short_text.squeeze(0)
         if self.short_text.dim() != 2 or self.short_text.size(1) != 512:
-            raise ValueError("❌ Invalid bank feature shape.")
+            raise ValueError(f"❌ Bank 形状错误!")
 
         self.v = v
         self.k = k
@@ -203,8 +201,6 @@ class Encoder(nn.Module):
 
         num_keep = max(1, int(N * self.k))
         topk_scores, topk_indices = torch.topk(patch_scores, k=num_keep, dim=1)
-        
-
         gather_idx = topk_indices.unsqueeze(-1).expand(-1, -1, D)
         visual_micro_all = torch.gather(x, 1, gather_idx)  # [B, num_keep, 512]
 
@@ -212,18 +208,21 @@ class Encoder(nn.Module):
         visual_macro_seq = visual_macro.unsqueeze(1)
         hybrid_visual_context = torch.cat([visual_macro_seq, visual_micro_all], dim=1)
 
-        # ==========================================================
-        # ==========================================================
+
 
         anchor_macro = visual_macro.unsqueeze(1)  # [B, 1, 512]
         anchor_micro = visual_micro_all.mean(dim=1, keepdim=True)  # [B, 1, 512]
 
+
         raw_anchors = torch.cat([anchor_macro, anchor_micro], dim=1)  # [B, 2, 512]
+
 
         learnable_bias = repeat(self.query_bias, 'n d -> b n d', b=B)  # [B, 2, 512]
 
+
         fu = self.vsa(raw_anchors, learnable_bias)
 
+  
         fu_t = repeat(self.latents_t, 'n d -> b n d', b=B)
 
         s = []
@@ -237,7 +236,47 @@ class Encoder(nn.Module):
                 s.append(fu)
             elif i == 1:
                 # --- Retrieval & LDC-Gate Logic ---
-                fu, fu_t, _ = self.layers(hybrid_visual_context, None, fu, fu_t, None)
+                retrieval_combined_list = []
+                for b_idx in range(B):
+                    # Data Prep
+                    x_selected = visual_micro_all[b_idx].unsqueeze(0)
+                    macro_query = visual_macro[b_idx].unsqueeze(0)
+                    short_text = self.short_text.to(x.device)
+
+                    # Micro Stream
+                    retrieval_micro, score_micro = process_features(x_selected, short_text, self.m, self.v)
+                    retrieval_micro = self.down_proj(retrieval_micro).unsqueeze(0)
+                    raw_conf_micro = score_micro.max().view(1)
+
+                    # Macro Stream
+                    retrieval_macro, score_macro = process_global_features(macro_query, short_text, top_n=5)
+                    retrieval_macro = retrieval_macro.unsqueeze(0)
+                    raw_conf_macro = score_macro.view(1)
+
+                    # Calibration & Weighting
+                    calibrated_micro = raw_conf_micro * self.micro_scale + self.micro_bias
+                    calibrated_macro = raw_conf_macro
+
+                    scores = torch.stack([calibrated_micro, calibrated_macro])
+                    weights = F.softmax(scores / self.temperature, dim=0)
+
+                    feat_micro_weighted = retrieval_micro * weights[0].view(1, 1, 1)
+                    feat_macro_weighted = retrieval_macro * weights[1].view(1, 1, 1)
+
+                    combined = torch.cat([feat_micro_weighted, feat_macro_weighted], dim=1)
+                    retrieval_combined_list.append(combined)
+
+                # Batch Stacking
+                max_len = max([t.size(1) for t in retrieval_combined_list])
+                padded_retrievals = []
+                for t in retrieval_combined_list:
+                    pad_len = max_len - t.size(1)
+                    if pad_len > 0:
+                        t = F.pad(t, (0, 0, 0, pad_len), value=0)
+                    padded_retrievals.append(t)
+                retrieval_batch = torch.cat(padded_retrievals, dim=0)
+
+                fu, fu_t, _ = self.layers(hybrid_visual_context, None, fu, fu_t, retrieval_batch)
                 st.append(fu_t)
                 s.append(fu)
             else:
